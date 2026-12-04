@@ -31,6 +31,34 @@ const TEXT_COUNT = 10;
 const MIN_WORDS = 150;
 const MAX_WORDS = 250;
 
+class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function apiErrorMessage(payload: unknown, status: number): string {
+  const detail = isRecord(payload) ? payload.detail : null;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    const messages = detail.flatMap((item) =>
+      isRecord(item) && typeof item.msg === "string" ? [item.msg] : [],
+    );
+    if (messages.length > 0) return messages.join(". ");
+  }
+  if (status === 401) return "Your session has expired. Please sign in again.";
+  if (status === 503) return "The AI service is unavailable. Please try again shortly.";
+  return `The server returned an error (HTTP ${status}). Please try again.`;
+}
+
 function countWords(value: string): number {
   return value.match(/[\p{L}\p{N}_]+(?:['’][\p{L}\p{N}_]+)*/gu)?.length ?? 0;
 }
@@ -42,20 +70,27 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.set("X-Requested-With", "TextAnalyzer");
   }
 
-  const response = await fetch(path, {
-    ...options,
-    headers,
-    credentials: "include",
-  });
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      ...options,
+      headers,
+      credentials: "include",
+    });
+  } catch {
+    throw new Error("Could not reach the server. Check its status and try again.");
+  }
   if (!response.ok) {
-    const body = await response.json().catch(() => null);
-    const detail = body?.detail;
-    const message = Array.isArray(detail)
-      ? detail.map((item: { msg?: string }) => item.msg).join(". ")
-      : typeof detail === "string"
-        ? detail
-        : "Something went wrong. Please try again.";
-    throw new Error(message);
+    const responseText = await response.text();
+    let payload: unknown = null;
+    if (responseText) {
+      try {
+        payload = JSON.parse(responseText) as unknown;
+      } catch {
+        payload = null;
+      }
+    }
+    throw new ApiError(apiErrorMessage(payload, response.status), response.status);
   }
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
@@ -129,8 +164,10 @@ function Icon({
 
 function AuthScreen({
   onAuthenticated,
+  serviceError,
 }: {
   onAuthenticated: (user: User) => void;
+  serviceError: string;
 }) {
   const [mode, setMode] = useState<AuthMode>("signup");
   const [email, setEmail] = useState("");
@@ -187,6 +224,7 @@ function AuthScreen({
             <h2>{mode === "signup" ? "Create your account" : "Sign in to continue"}</h2>
             <p>{mode === "signup" ? "Save your reflections and return whenever you like." : "Your past reflections are right where you left them."}</p>
           </div>
+          {serviceError && <div className="error-banner" role="alert">{serviceError}</div>}
           <form onSubmit={submit} className="auth-form">
             <label htmlFor="email">Email address</label>
             <input id="email" type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} required maxLength={320} />
@@ -229,11 +267,11 @@ function TextEntry({
       <div className="text-card-top">
         <div className="text-card-label">
           <span className="text-number">{String(index + 1).padStart(2, "0")}</span>
-          <label htmlFor={`text-${index}`}>Reflection {index + 1}</label>
+          <label htmlFor={`text-${index}`}>Text {index + 1}</label>
         </div>
         <span className={`word-count ${valid ? "word-count-valid" : ""}`}>
           {valid && <Icon name="check" size={13} />}
-          {words} <span>/ 200 words</span>
+          {words} <span>{words === 1 ? "word" : "words"}</span>
         </span>
       </div>
       <textarea
@@ -246,9 +284,9 @@ function TextEntry({
         aria-invalid={touched && !valid}
       />
       <div className="text-card-bottom" id={`help-${index}`}>
-        <span>Give this one a little room.</span>
+        <span>150–250 words required</span>
         <span className={words > MAX_WORDS ? "word-limit-over" : ""}>
-          {words < MIN_WORDS ? `${MIN_WORDS - words} more to go` : words > MAX_WORDS ? `${words - MAX_WORDS} over limit` : "Looking good"}
+          {words < MIN_WORDS ? `Add ${MIN_WORDS - words} more words` : words > MAX_WORDS ? `${words - MAX_WORDS} over limit` : "Valid"}
         </span>
       </div>
     </article>
@@ -264,8 +302,11 @@ function App() {
   const [selected, setSelected] = useState<Submission | null>(null);
   const [submissionsLoading, setSubmissionsLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
   const [error, setError] = useState("");
   const [historyError, setHistoryError] = useState("");
+  const [serviceError, setServiceError] = useState("");
+  const [signOutError, setSignOutError] = useState("");
   const [notice, setNotice] = useState("");
 
   const validCount = useMemo(
@@ -299,8 +340,13 @@ function App() {
           void loadHistory();
         }
       })
-      .catch(() => {
-        if (active) setUser(null);
+      .catch((reason: unknown) => {
+        if (active) {
+          setUser(null);
+          if (!(reason instanceof ApiError && reason.status === 401)) {
+            setServiceError(reason instanceof Error ? reason.message : "The service is unavailable.");
+          }
+        }
       })
       .finally(() => {
         if (active) setLoadingUser(false);
@@ -312,6 +358,18 @@ function App() {
     setTexts((current) => current.map((text, position) => position === index ? value : text));
     setError("");
     setNotice("");
+  }
+
+  function showNewTexts() {
+    setPage("write");
+    setSelected(null);
+    setError("");
+  }
+
+  function handleAuthenticated(authenticatedUser: User) {
+    setServiceError("");
+    setUser(authenticatedUser);
+    void loadHistory();
   }
 
   async function submitTexts(event: React.FormEvent<HTMLFormElement>) {
@@ -353,37 +411,42 @@ function App() {
   }
 
   async function signOut() {
+    setSigningOut(true);
+    setSignOutError("");
     try {
       await request<void>("/auth/logout", { method: "POST" });
       setUser(null);
       setSubmissions([]);
       setSelected(null);
-      setPage("write");
+      setTexts(Array(TEXT_COUNT).fill(""));
+      setError("");
+      setHistoryError("");
     } catch (reason) {
-      setPage("write");
-      setError(reason instanceof Error ? reason.message : "Could not sign out.");
+      setSignOutError(reason instanceof Error ? reason.message : "Could not sign out.");
+    } finally {
+      setSigningOut(false);
     }
   }
 
   if (loadingUser) {
-    return <main className="loading-screen"><span className="loading-mark"><Icon name="sparkle" size={21} /></span><span>Making a little space...</span></main>;
+    return <main className="loading-screen"><span>Loading your account…</span></main>;
   }
 
-  if (!user) return <AuthScreen onAuthenticated={(authenticatedUser) => { setUser(authenticatedUser); void loadHistory(); }} />;
+  if (!user) return <AuthScreen onAuthenticated={handleAuthenticated} serviceError={serviceError} />;
 
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <a className="brand" href="/" aria-label="Commonplace home">
+        <button className="brand brand-button" type="button" onClick={showNewTexts} aria-label="Text Analyzer home">
           <span className="brand-mark"><Icon name="sparkle" size={19} /></span>
-          <span>commonplace</span>
-        </a>
-        <div className="sidebar-caption">YOUR SPACE</div>
+          <span>Text Analyzer</span>
+        </button>
+        <button className="sidebar-caption" type="button" onClick={showNewTexts}>YOUR SPACE</button>
         <nav className="sidebar-nav" aria-label="Main navigation">
-          <button className={page === "write" ? "nav-link nav-link-active" : "nav-link"} onClick={() => { setPage("write"); setSelected(null); }}>
-            <Icon name="grid" size={17} /> New reflection
+          <button type="button" className={page === "write" ? "nav-link nav-link-active" : "nav-link"} onClick={showNewTexts}>
+            New text set
           </button>
-          <button className={page === "history" ? "nav-link nav-link-active" : "nav-link"} onClick={() => { setPage("history"); setSelected(null); void loadHistory(); }}>
+          <button type="button" className={page === "history" ? "nav-link nav-link-active" : "nav-link"} onClick={() => { setPage("history"); setSelected(null); void loadHistory(); }}>
             <Icon name="clock" size={17} /> Your history
             {submissions.length > 0 && <span className="nav-count">{submissions.length}</span>}
           </button>
@@ -396,15 +459,22 @@ function App() {
         <div className="sidebar-user">
           <span className="avatar">{user.email.slice(0, 1).toUpperCase()}</span>
           <span className="user-email" title={user.email}>{user.email}</span>
-          <button className="signout-button" onClick={() => void signOut()} title="Sign out" aria-label="Sign out"><Icon name="arrow" size={16} /></button>
+          <button className="signout-button" type="button" onClick={() => void signOut()} disabled={signingOut}>
+            {signingOut ? "Signing out…" : "Sign out"}
+          </button>
         </div>
       </aside>
 
       <main className="main-panel">
         <header className="topbar">
-          <div className="breadcrumb"><span>Your space</span><span className="breadcrumb-dot">/</span><strong>{page === "write" ? selected ? "Your analysis" : "New reflection" : "Your history"}</strong></div>
+          <div className="breadcrumb">
+            <button type="button" onClick={showNewTexts}>Your space</button>
+            <span className="breadcrumb-dot">/</span>
+            <strong>{page === "write" ? selected ? "Your analysis" : "New text set" : "Your history"}</strong>
+          </div>
           <span className="topbar-date">{new Intl.DateTimeFormat("en", { weekday: "short", month: "short", day: "numeric" }).format(new Date())}</span>
         </header>
+        {signOutError && <div className="error-banner global-error" role="alert">{signOutError}</div>}
 
         {page === "write" && (
           <section className="content-wrap">
@@ -414,9 +484,9 @@ function App() {
               <>
                 <div className="page-intro">
                   <div className="intro-copy">
-                    <span className="eyebrow"><span className="eyebrow-dot" /> THE REFLECTION ROOM</span>
-                    <h1>What's been on<br />your <em>mind?</em></h1>
-                    <p>Write ten short reflections. We’ll find the threads that weave them together.</p>
+                    <span className="eyebrow"><span className="eyebrow-dot" /> TEXT ANALYZER</span>
+                    <h1>Analyze ten<br />pieces of <em>writing.</em></h1>
+                    <p>Enter ten texts. Get one combined analysis of their themes, tone, and key takeaways.</p>
                   </div>
                   <div className="intro-art" aria-hidden="true">
                     <span className="art-orbit orbit-one" /><span className="art-orbit orbit-two" />
@@ -427,7 +497,7 @@ function App() {
                 {notice && <div className="success-banner"><Icon name="check" size={17} />{notice}<button onClick={() => setNotice("")} aria-label="Dismiss message">×</button></div>}
                 <form onSubmit={submitTexts} className="reflection-form">
                   <div className="section-heading">
-                    <div><h2>Your ten reflections</h2><p>No perfect words needed. Just yours.</p></div>
+                    <div><h2>Your ten texts</h2><p>Each text must contain 150–250 words.</p></div>
                     <div className="progress-pill"><span className="progress-value">{String(validCount).padStart(2, "0")}</span><span> / 10 ready</span></div>
                   </div>
                   <div className="progress-track"><span style={{ width: `${validCount * 10}%` }} /></div>
@@ -437,10 +507,13 @@ function App() {
                   {error && <div className="error-banner form-error" role="alert">{error}</div>}
                   <div className="submit-row">
                     <div className="submit-meta"><span className="submit-meta-icon"><Icon name="book" size={16} /></span><span>{totalWords.toLocaleString()} words across your reflections</span></div>
-                    <button className="button button-dark submit-button" type="submit" disabled={submitting || validCount !== TEXT_COUNT}>
+                    <button className="button button-dark submit-button" type="submit" aria-describedby="submit-hint" disabled={submitting || validCount !== TEXT_COUNT}>
                       {submitting ? <><span className="button-spinner" />Finding the threads...</> : <>Find the bigger picture<Icon name="arrow" size={17} /></>}
                     </button>
                   </div>
+                  <p className="submit-hint" id="submit-hint" aria-live="polite">
+                    {validCount === TEXT_COUNT ? "All ten texts are ready to analyze." : `${validCount} of 10 ready. Each text needs 150–250 words.`}
+                  </p>
                   <p className="privacy-inline">Your reflections are private and only visible to you.</p>
                 </form>
               </>
@@ -460,13 +533,13 @@ function App() {
             </div>
             <div className="section-heading history-heading">
               <div><h2>Past reflections</h2><p>{submissions.length} {submissions.length === 1 ? "collection" : "collections"} saved</p></div>
-              <button className="button button-light" onClick={() => { setPage("write"); setSelected(null); }}>New reflection<Icon name="arrow" size={16} /></button>
+              <button className="button button-light" type="button" onClick={showNewTexts}>New text set<Icon name="arrow" size={16} /></button>
             </div>
             {historyError && <div className="error-banner" role="alert">{historyError}</div>}
             {submissionsLoading ? (
               <div className="empty-state"><span className="loading-mark"><Icon name="sparkle" size={19} /></span><p>Gathering your reflections...</p></div>
             ) : submissions.length === 0 ? (
-              <div className="empty-state"><span className="empty-icon"><Icon name="book" size={23} /></span><h3>Your story starts here.</h3><p>Once you’ve written your first set of reflections, you’ll find it here.</p><button className="button button-dark" onClick={() => { setPage("write"); setSelected(null); }}>Write your first set<Icon name="arrow" size={16} /></button></div>
+              <div className="empty-state"><span className="empty-icon"><Icon name="book" size={23} /></span><h3>No saved analyses yet</h3><p>Your completed text sets and analyses will appear here.</p><button className="button button-dark" type="button" onClick={showNewTexts}>Start a text set<Icon name="arrow" size={16} /></button></div>
             ) : (
               <div className="history-list">
                 {submissions.map((submission, index) => (
